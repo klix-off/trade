@@ -6,8 +6,14 @@ st.set_page_config(page_title="Stock Practice Assistant", layout="wide")
 INDICES = {"Nifty 50": "^NSEI", "Sensex": "^BSESN", "India VIX": "^INDIAVIX"}
 SECTORS = {"Bank": "^NSEBANK", "IT": "^CNXIT", "Auto": "^CNXAUTO",
            "Pharma": "^CNXPHARMA", "FMCG": "^CNXFMCG", "Metal": "^CNXMETAL"}
-DEFAULT_WATCH = ("RELIANCE.NS, TCS.NS, HDFCBANK.NS, INFY.NS, ICICIBANK.NS, ITC.NS, SBIN.NS, LT.NS, "
-                 "BHARTIARTL.NS, AXISBANK.NS, KOTAKBANK.NS, HINDUNILVR.NS, MARUTI.NS, SUNPHARMA.NS, WIPRO.NS")
+DEFAULT_WATCH = (
+    "ADANIENT.NS, ADANIPORTS.NS, APOLLOHOSP.NS, ASIANPAINT.NS, AXISBANK.NS, BAJAJ-AUTO.NS, BAJFINANCE.NS, "
+    "BAJAJFINSV.NS, BHARTIARTL.NS, CIPLA.NS, COALINDIA.NS, DRREDDY.NS, EICHERMOT.NS, ETERNAL.NS, GRASIM.NS, "
+    "HCLTECH.NS, HDFCBANK.NS, HDFCLIFE.NS, HINDALCO.NS, HINDUNILVR.NS, ICICIBANK.NS, INDUSINDBK.NS, INFY.NS, "
+    "ITC.NS, JIOFIN.NS, JSWSTEEL.NS, KOTAKBANK.NS, LT.NS, M&M.NS, MARUTI.NS, NESTLEIND.NS, NTPC.NS, ONGC.NS, "
+    "POWERGRID.NS, RELIANCE.NS, SBILIFE.NS, SBIN.NS, SHRIRAMFIN.NS, SUNPHARMA.NS, TATACONSUM.NS, TATASTEEL.NS, "
+    "TCS.NS, TECHM.NS, TITAN.NS, TRENT.NS, ULTRACEMCO.NS, WIPRO.NS"
+)
 POS_WORDS = {"surge", "gain", "profit", "growth", "beat", "record", "upgrade", "rally", "strong", "dividend"}
 NEG_WORDS = {"fall", "loss", "miss", "probe", "downgrade", "fraud", "weak", "decline", "penalty", "default"}
 SHORT, LONG = "Short-term", "Long-term"
@@ -41,6 +47,35 @@ def prices(sym, period="1y"):
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     return df.dropna()
+
+@st.cache_data(ttl=86400)
+def universe():
+    try:
+        import io, requests
+        t = requests.get("https://archives.nseindia.com/content/indices/ind_nifty500list.csv",
+                         headers={"User-Agent": "Mozilla/5.0"}, timeout=15).text
+        df = pd.read_csv(io.StringIO(t))
+        return [s + ".NS" for s in df[df["Series"] == "EQ"]["Symbol"]]
+    except Exception:
+        return [s.strip() for s in DEFAULT_WATCH.split(",")]
+
+@st.cache_data(ttl=900, show_spinner=False)
+def batch_history(symbols, period):
+    out = {}
+    for i in range(0, len(symbols), 100):
+        chunk = list(symbols[i:i + 100])
+        try:
+            raw = yf.download(chunk, period=period, interval="1d", auto_adjust=True,
+                              group_by="ticker", threads=True, progress=False)
+        except Exception:
+            continue
+        for s in chunk:
+            try:
+                df = raw[s].dropna()
+                if len(df) > 80: out[s] = df
+            except Exception:
+                pass
+    return out
 
 @st.cache_data(ttl=30)
 def live_price(sym):
@@ -139,8 +174,8 @@ def size_long(capital, risk_pct, price, stop, max_pos_pct=15):
     return max(min(qty, int(capital * max_pos_pct / 100 // price)), 0)
 
 # ---- Short-term analysis
-def analyze(sym, period, fast, slow, capital, risk_pct, rr, extra):
-    raw = prices(sym, period)
+def analyze(sym, period, fast, slow, capital, risk_pct, rr, extra, df=None):
+    raw = df if df is not None else prices(sym, period)
     if len(raw) < 80:
         return None
     d = indicators(raw, fast, slow)
@@ -157,8 +192,8 @@ def analyze(sym, period, fast, slow, capital, risk_pct, rr, extra):
                 qty=size(capital, risk_pct, price, atr))
 
 # ---- Long-term analysis
-def analyze_long(sym, capital, risk_pct, lstop):
-    raw = prices(sym, "5y")
+def analyze_long(sym, capital, risk_pct, lstop, df=None):
+    raw = df if df is not None else prices(sym, "5y")
     if len(raw) < 250:
         return None
     d = indicators(raw, 50, 200)
@@ -227,12 +262,14 @@ def invested():
 st.sidebar.title("Settings")
 mode = st.sidebar.radio("Mode", ["Beginner", "Advanced"], help="Beginner shows simple suggestions. Advanced shows all 8 agents and every control.")
 adv = mode == "Advanced"
-with st.sidebar.expander("Stock list"):
-    watch_text = st.text_area("Stocks to scan (Yahoo symbols, comma separated)", DEFAULT_WATCH, height=130)
+with st.sidebar.expander("Your own stock list"):
+    watch_text = st.text_area("Used only when 'My own list' is chosen below (Yahoo symbols, comma separated)", DEFAULT_WATCH, height=130)
 watch = [s.strip().upper() for s in watch_text.replace("\n", ",").split(",") if s.strip()]
+scope = st.sidebar.radio("What to scan", ["Whole market (Nifty 500)", "My own list"])
+universe_list = universe() if scope.startswith("Whole") else watch
 capital = st.sidebar.number_input("Practice money (INR)", value=100000, step=10000, help="Fake money used for sizing your practice trades.")
 if adv:
-    sym = st.sidebar.selectbox("Focus stock", watch)
+    sym = st.sidebar.selectbox("Focus stock", universe_list)
     period = st.sidebar.selectbox("History for focus stock", ["6mo", "1y", "2y", "5y"], index=2)
     risk_pct = st.sidebar.slider("Risk per trade %", 0.25, 3.0, 1.0, 0.25, help="How much of your money you accept losing if the stop-loss is hit.")
     rr = st.sidebar.slider("Short-term target reward : risk", 1.0, 4.0, 1.5, 0.5, help="1.5 means the profit target is 1.5 times the distance to your stop-loss.")
@@ -249,17 +286,41 @@ else:
 
 # ---------------- Shared screens ----------------
 def run_scan(h):
-    results, bar = [], st.progress(0.0, text="Scanning stocks...")
-    for i, s in enumerate(watch):
+    lt = h == LONG
+    syms = tuple(universe_list)
+    with st.spinner(f"Downloading prices for {len(syms)} stocks. The first scan can take a few minutes..."):
+        data = batch_history(syms, "3y" if lt else "1y")
+    cands = []
+    for s, df in data.items():
         try:
-            a = analyze_long(s, capital, risk_pct, lstop) if h == LONG else analyze(s, "1y", fast, slow, capital, risk_pct, rr, extra)
+            d = indicators(df, 50, 200) if lt else indicators(df, fast, slow)
+            r = d.iloc[-1]
+            if float(d["Volume"].tail(20).mean() * r.Close) < 2e7:
+                continue
+            if lt:
+                if r.EMA_F > r.EMA_S and r.Close > r.EMA_S and r.Close < r.EMA_S * 1.25:
+                    cands.append((float(r.Close / d["Close"].iloc[-126] - 1), s))
+            else:
+                tech = technical(d)[1]
+                if tech >= 3 and r.EMA_F > r.EMA_S:
+                    cands.append(((tech, float(r.Close / d["Close"].iloc[-21] - 1)), s))
+        except Exception:
+            continue
+    cands.sort(reverse=True)
+    top = [s for _, s in cands[:(40 if lt else 25)]]
+    results, bar = [], st.progress(0.0, text="Analysing the best candidates...")
+    for i, s in enumerate(top):
+        try:
+            a = (analyze_long(s, capital, risk_pct, lstop, df=data[s]) if lt
+                 else analyze(s, "1y", fast, slow, capital, risk_pct, rr, extra, df=data[s]))
         except Exception:
             a = None
         if a: results.append(a)
-        bar.progress((i + 1) / len(watch), text=f"Scanned {i + 1} of {len(watch)}")
+        bar.progress((i + 1) / max(len(top), 1), text=f"Analysed {i + 1} of {len(top)} candidates")
     bar.empty()
     st.session_state["scan_" + h] = results
     st.session_state["time_" + h] = now()
+    st.session_state["funnel_" + h] = (len(data), len(cands), len(top))
 
 def try_buy(a, h):
     held = st.session_state.positions.get(a["symbol"])
@@ -287,9 +348,12 @@ def plan_tab(h):
         run_scan(h)
     scan = st.session_state.get("scan_" + h, [])
     if not scan:
-        st.info("Press the button to scan your stock list. It can take a minute the first time.")
+        st.info("Press the button to scan the market. The first scan can take a few minutes.")
         return
     st.caption(f"Last scan: {st.session_state.get('time_' + h)}")
+    f = st.session_state.get("funnel_" + h)
+    if f:
+        st.caption(f"Screened {f[0]} stocks, {f[1]} passed the first filter, and the best {f[2]} were analysed in detail.")
     buys = sorted([a for a in scan if a["signal"] == "BUY"], key=lambda a: -a["score"])
     others = [a for a in scan if a["signal"] != "BUY"]
     if not buys:
@@ -421,7 +485,7 @@ st.warning("Learning tool only. This app uses fake money and places no real orde
 if not adv:
     with st.expander("How this works", expanded=not st.session_state.trades):
         st.markdown("1. Choose **Short-term trades** (days to weeks) or **Long-term investments** (months to years).\n"
-                    "2. Press the find button. Each pick shows how many shares to consider, where to exit, and why.\n"
+                    "2. Press the find button. The app screens the Nifty 500 and shows the best picks, with how many shares to consider, where to exit, and why.\n"
                     "3. Press **Practice-buy** to try it with fake money.\n"
                     "4. **My practice portfolio** keeps the two groups apart and tells you in plain words when to sell.")
     tabs = st.tabs(["Short-term trades", "Long-term investments", "My practice portfolio", "Learn"])
@@ -442,7 +506,7 @@ else:
     with tabs[2]:
         table, breadth = market_research(watch, fast, slow)
         st.dataframe(table, use_container_width=True, hide_index=True)
-        st.metric("Stocks in your list above their slow EMA", f"{breadth:.0%}")
+        st.metric("Stocks in your own list above their slow EMA", f"{breadth:.0%}")
     with tabs[3]:
         news_df, sent = news_sentiment(sym)
         st.dataframe(news_df, use_container_width=True)
